@@ -1,0 +1,8 @@
+{
+  "name": "jernong-website",
+  "version": "1.0.0",
+  "private": true,
+  "description": "JERNONG dog adoption website with one HTML, one CSS and one JS file",
+  "engines": { "node": ">=24.0.0" },
+  "scripts": { "start": "node app.js" }
+}
