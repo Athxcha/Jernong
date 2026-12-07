@@ -1,6 +1,7 @@
 /* -----JERNONG: Node.js Backend and database----- */
 // -----Backend: เซิร์ฟเวอร์ ฐานข้อมูล และการตรวจข้อมูล-----
 async function startServer() {
+    // เริ่ม backend: เตรียมโฟลเดอร์/ฐานข้อมูล สร้าง API แล้วเปิด HTTP server
     const http = require('node:http');
     const fs = require('node:fs');
     const fsPromises = require('node:fs/promises');
@@ -15,6 +16,8 @@ async function startServer() {
     fs.mkdirSync(dataDirectory, { recursive: true });
     fs.mkdirSync(dogPhotosDirectory, { recursive: true });
     const db = new DatabaseSync(path.join(dataDirectory, 'jernong.sqlite'));
+    // ตาราง users/sessions เก็บบัญชี, dogs/dog_traits เก็บประกาศ,
+    // favorites/requests เก็บรายการโปรดและคำขอ, conversations/messages เก็บแชท
     db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
     CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),expires INTEGER NOT NULL);
@@ -27,44 +30,55 @@ async function startServer() {
     const run = (sql, ...params) => db.prepare(sql).run(...params);
     const get = (sql, ...params) => db.prepare(sql).get(...params);
     const all = (sql, ...params) => db.prepare(sql).all(...params);
+    // run ใช้ INSERT/UPDATE/DELETE, get อ่านหนึ่งแถว, all อ่านหลายแถว
     const fail = (status, message) => {
+        // โยนข้อผิดพลาดพร้อม HTTP status ให้ส่วน catch ด้านล่างตอบเป็น JSON
         const error = new Error(message);
         error.status = status;
         throw error;
     };
     function textField(value, label, max = 100, min = 1) {
+        // ตรวจข้อความจากฟอร์มให้เป็น string และยาวตามกำหนดก่อนเขียนลง SQLite
         if (typeof value !== 'string' || value.trim().length < min || value.trim().length > max)
             fail(400, `${label}ต้องมี ${min}–${max} ตัวอักษร`);
         return value.trim();
     }
     function passwordField(value) {
+        // ตรวจความยาวรหัสผ่าน; ไม่ trim เพราะช่องว่างอาจเป็นส่วนหนึ่งของรหัสผ่าน
         if (typeof value !== 'string' || value.length < 8 || value.length > 128)
             fail(400, 'รหัสผ่านต้องมี 8–128 ตัวอักษร');
         return value;
     }
     async function passwordHash(value, salt = crypto.randomBytes(16).toString('hex')) {
+        // ใช้ scrypt กับ salt แล้วเก็บ salt:hash แทนการเก็บรหัสผ่านจริง
         return `${salt}:${(await scrypt(value, salt, 64)).toString('hex')}`;
     }
+    // hash token ก่อนเก็บในฐานข้อมูล; cookie ในเบราว์เซอร์เก็บ token ตัวจริง
     const tokenHash = token => crypto.createHash('sha256').update(token).digest('hex');
     function cookieToken(req) {
+        // อ่าน jernong_session จาก Cookie ที่เบราว์เซอร์ส่งมากับ HTTP request
         return (req.headers.cookie || '').split(';').map(part => part.trim()).find(part => part.startsWith('jernong_session='))?.slice(16) || '';
     }
     function currentUser(req) {
+        // ใช้ hash ของ cookie ไป JOIN sessions กับ users และเช็กว่ายังไม่หมดอายุ
         return get('SELECT u.id,u.name,u.email FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token=? AND s.expires>?', tokenHash(cookieToken(req)), Date.now()) || null;
     }
     function requireUser(req) {
+        // API ที่ต้องล็อกอินเรียกฟังก์ชันนี้; ไม่มี session ที่ใช้ได้จะตอบ 401
         const user = currentUser(req);
         if (!user)
             fail(401, 'กรุณาเข้าสู่ระบบก่อน');
         return user;
     }
     function setSession(res, userId) {
+        // สมัคร/ล็อกอินสำเร็จ: สร้าง token ใหม่ เก็บ hash ใน sessions แล้วส่ง cookie กลับ
         const token = crypto.randomBytes(32).toString('hex');
         run('DELETE FROM sessions WHERE expires<?', Date.now());
         run('INSERT INTO sessions VALUES(?,?,?)', tokenHash(token), userId, Date.now() + 7 * 86400000);
         res.setHeader('Set-Cookie', `jernong_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800${process.env.COOKIE_SECURE === '1' ? '; Secure' : ''}`);
     }
     async function readBody(req) {
+        // อ่าน JSON ที่ app.js ส่งมา และจำกัดขนาดก่อนแปลงเป็น object
         if (!(req.headers['content-type'] || '').startsWith('application/json'))
             fail(415, 'ต้องส่งข้อมูลแบบ JSON');
         let size = 0;
@@ -86,6 +100,7 @@ async function startServer() {
         }
     }
     function photoField(value) {
+        // รับ Data URL จาก FileReader ฝั่ง app.js แล้วตรวจชนิดไฟล์จริงและขนาดไม่เกิน 3 MB
         const match = typeof value === 'string' && value.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
         if (!match)
             fail(400, 'Please select a JPEG, PNG, or WebP image');
@@ -97,12 +112,14 @@ async function startServer() {
         return { bytes, extension, contentType: 'image/' + match[1] };
     }
     async function saveDogPhoto(id, photo) {
+        // บันทึก bytes ลง uploads/dogs/<id>.<นามสกุล>; คืนตำแหน่งไฟล์ไว้เก็บใน dogs.photo
         const fileName = id + '.' + photo.extension;
         await fsPromises.writeFile(path.join(dogPhotosDirectory, fileName), photo.bytes);
         return 'uploads/dogs/' + fileName;
     }
     // Move existing Base64 photos out of SQLite when the server starts.
     async function migrateLegacyPhotos() {
+        // ถ้าข้อมูลเก่าเก็บรูป Base64 ใน SQLite ให้ย้ายออกเป็นไฟล์เมื่อเริ่มเซิร์ฟเวอร์
         const oldPhotos = all("SELECT id,photo FROM dogs WHERE photo LIKE 'data:image/%'");
         for (const oldPhoto of oldPhotos) {
             const photo = photoField(oldPhoto.photo);
@@ -111,6 +128,7 @@ async function startServer() {
         }
     }
     function dogRecord(id) {
+        // ค้นประกาศตาม ID; API รูป/คำขอ/แชทใช้ร่วมกันและตอบ 404 ถ้าไม่มี
         if (typeof id !== 'string')
             fail(400, 'รหัสประกาศไม่ถูกต้อง');
         const dog = get('SELECT * FROM dogs WHERE id=?', id);
@@ -120,6 +138,7 @@ async function startServer() {
     }
     await migrateLegacyPhotos();
     function memberConversation(id, user) {
+        // อนุญาตอ่าน/ส่งข้อความเฉพาะเจ้าของประกาศหรือผู้เริ่มห้องแชทนี้
         const row = get('SELECT c.*,d.owner_id,d.name AS dog_name FROM conversations c JOIN dogs d ON d.id=c.dog_id WHERE c.id=?', id);
         if (!row || ![row.owner_id, row.visitor_id].includes(user.id))
             fail(404, 'ไม่พบบทสนทนา');
@@ -130,17 +149,20 @@ async function startServer() {
     const dogIsReady = "NOT EXISTS (SELECT 1 FROM requests AS accepted WHERE accepted.dog_id=d.id AND accepted.status IN ('accepted','completed'))";
     const dogHasHome = "EXISTS (SELECT 1 FROM requests AS adoption WHERE adoption.dog_id=d.id AND adoption.status='completed')";
     function listDogs(ownerId) {
+        // อ่านประกาศจาก dogs JOIN users; ownerId มีค่าเมื่อขอดูประกาศของโปรไฟล์เดียว
         const where = ownerId === undefined ? '' : ' WHERE d.owner_id=?';
         const params = ownerId === undefined ? [] : [ownerId];
         const dogs = all(`SELECT d.*, ${dogIsReady} AS ready, ${dogHasHome} AS has_home,
       (SELECT json_group_array(trait) FROM dog_traits WHERE dog_id=d.id) AS traits
       FROM (${dogSelect}) AS d${where} ORDER BY d.created_at DESC`, ...params);
         return dogs.map(d => ({
+            // แปลง traits จาก JSON เป็น array และสร้าง URL รูป; ready คำนวณจากสถานะคำขอ
             ...d, photo: `/api/dogs/${d.id}/photo`, traits: JSON.parse(d.traits), ready: Boolean(d.ready), has_home: Boolean(d.has_home)
         }));
     }
     const attempts = new Map();
     function throttle(req, action, limit) {
+        // นับคำขอแต่ละ IP/ประเภทในช่วง 1 นาที เพื่อลดการยิงล็อกอิน/โพสต์/ข้อความถี่เกินไป
         const now = Date.now(), key = `${req.socket.remoteAddress}:${action}`;
         let bucket = attempts.get(key);
         if (!bucket || bucket.until < now) {
@@ -155,10 +177,12 @@ async function startServer() {
                     attempts.delete(k);
     }
     function json(res, status, data) {
+        // ส่งคำตอบ HTTP status พร้อม object ที่แปลงเป็น JSON กลับไปให้ api() ใน app.js
         res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify(data));
     }
     const server = http.createServer(async (req, res) => {
+        // ทุก request เข้ามาที่นี่: อ่าน URL/วิธี GET POST ฯลฯ แล้วเลือก API หรือไฟล์ที่ต้องตอบ
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Referrer-Policy', 'same-origin');
         res.setHeader('X-Frame-Options', 'DENY');
@@ -168,6 +192,7 @@ async function startServer() {
             if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method))
                 fail(405, 'ไม่รองรับคำสั่งนี้');
             if (!['GET', 'HEAD'].includes(method)) {
+                // งานที่แก้ข้อมูลต้องมาจากเว็บต้นทางเดียวกัน
                 if (req.headers.origin) {
                     let origin;
                     try {
@@ -184,10 +209,13 @@ async function startServer() {
             }
             // -----Backend: สมัครสมาชิก ล็อกอิน ล็อกเอาต์ และตรวจบัญชี-----
             if (route === '/api/health' && method === 'GET')
+                // ใช้ตรวจว่า backend ยังตอบคำขอได้
                 return json(res, 200, { ok: true });
             if (route === '/api/me' && method === 'GET')
+                // app.js เรียกตอนเปิดเว็บเพื่อทราบว่าคนที่ถือ cookie นี้ล็อกอินอยู่หรือไม่
                 return json(res, 200, { user: currentUser(req) });
             if (route === '/api/signup' && method === 'POST') {
+                // รับฟอร์มสมัครจาก app.js ตรวจข้อมูล/อีเมลซ้ำ แล้ว INSERT users
                 throttle(req, 'signup', 15);
                 const body = await readBody(req);
                 const name = textField(body.name, 'ชื่อ', 80), email = textField(body.email, 'อีเมล', 254).toLowerCase(), password = passwordField(body.password);
@@ -202,10 +230,12 @@ async function startServer() {
                     id: crypto.randomUUID(), name, email
                 };
                 run('INSERT INTO users VALUES(?,?,?,?)', user.id, name, email, hashed);
+                // ส่ง cookie ของ session และข้อมูลผู้ใช้กลับไปให้หน้าเว็บ
                 setSession(res, user.id);
                 return json(res, 201, { user });
             }
             if (route === '/api/login' && method === 'POST') {
+                // รับอีเมล/รหัสผ่านจากฟอร์มล็อกอิน แล้วเทียบ hash กับ users.password
                 throttle(req, 'login', 20);
                 const body = await readBody(req);
                 const email = textField(body.email, 'อีเมล', 254).toLowerCase(), password = passwordField(body.password);
@@ -220,12 +250,14 @@ async function startServer() {
                     } });
             }
             if (route === '/api/logout' && method === 'POST') {
+                // ลบ session ใน SQLite และสั่งเบราว์เซอร์ล้าง cookie
                 run('DELETE FROM sessions WHERE token=?', tokenHash(cookieToken(req)));
                 res.setHeader('Set-Cookie', 'jernong_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
                 return json(res, 200, { ok: true });
             }
             const profileMatch = route.match(/^\/api\/profiles\/([a-f0-9-]+)$/);
             if (profileMatch && method === 'GET') {
+                // app.js ขอโปรไฟล์ตาม ID; ส่งชื่อผู้ใช้พร้อมประกาศที่เจ้าของคนนั้นลงไว้
                 const profile = get('SELECT id,name FROM users WHERE id=?', profileMatch[1]);
                 if (!profile)
                     fail(404, 'ไม่พบโปรไฟล์นี้');
@@ -233,9 +265,11 @@ async function startServer() {
             }
             // -----Backend: ประกาศหาบ้านและรูปน้องหมา-----
             if (route === '/api/dogs' && method === 'GET') {
+                // loadDogs() ใน app.js รับรายการหมาทั้งหมดไปแสดงหน้าแรกและหน้าค้นหา
                 return json(res, 200, { dogs: listDogs() });
             }
             if (route === '/api/dogs' && method === 'POST') {
+                // ฟอร์มลงประกาศใน app.js ส่ง JSON ที่มีข้อมูลหมา/นิสัย/รูปเข้ามาตรงนี้
                 const user = requireUser(req);
                 throttle(req, 'post', 20);
                 const body = await readBody(req);
@@ -254,12 +288,14 @@ async function startServer() {
                 const photoData = photoField(body.photo), id = crypto.randomUUID(), photo = await saveDogPhoto(id, photoData);
                 db.exec('BEGIN IMMEDIATE');
                 try {
+                    // บันทึก dogs และ dog_traits ใน transaction เดียวกัน สำเร็จแล้ว COMMIT
                     run('INSERT INTO dogs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', id, user.id, name, breed, body.sex, body.months, body.size, location, description, contact, photo, Date.now());
                     for (const trait of new Set(traits))
                         run('INSERT INTO dog_traits VALUES(?,?)', id, trait);
                     db.exec('COMMIT');
                 }
                 catch (error) {
+                    // ถ้าบันทึกข้อมูลไม่สำเร็จ ย้อน SQL และลบรูปที่เพิ่งเขียนไม่ให้เหลือไฟล์กำพร้า
                     db.exec('ROLLBACK');
                     await fsPromises.unlink(path.join(__dirname, photo)).catch(() => {});
                     throw error;
@@ -269,6 +305,7 @@ async function startServer() {
             // Return the saved image file when the browser requests a dog's photo.
             let match = route.match(/^\/api\/dogs\/([^/]+)\/photo$/);
             if (match && method === 'GET') {
+                // <img> เรียก GET /api/dogs/<id>/photo; หารูปของประกาศแล้วส่ง bytes กลับ
                 const dog = dogRecord(match[1]);
                 if (dog.photo.startsWith('data:image/')) {
                     const oldPhoto = photoField(dog.photo);
@@ -294,11 +331,13 @@ async function startServer() {
             }
             // -----Backend: รายการโปรดผูกกับบัญชีผู้ใช้-----
             if (route === '/api/favorites' && method === 'GET') {
+                // loadFavorites() ขอเฉพาะ ID หมาที่บัญชีนี้บันทึกไว้
                 const user = requireUser(req);
                 return json(res, 200, { ids: all('SELECT dog_id FROM favorites WHERE user_id=?', user.id).map(r => r.dog_id) });
             }
             match = route.match(/^\/api\/favorites\/([^/]+)$/);
             if (match && ['PUT', 'DELETE'].includes(method)) {
+                // หัวใจใน app.js ส่ง PUT เพื่อเพิ่ม หรือ DELETE เพื่อลบจาก favorites
                 const user = requireUser(req), id = match[1];
                 dogRecord(id);
                 if (method === 'PUT')
@@ -309,6 +348,7 @@ async function startServer() {
             }
             // -----Backend: คำขอรับเลี้ยงและการตอบรับของเจ้าของประกาศ-----
             if (route === '/api/requests' && method === 'POST') {
+                // ปุ่มส่งคำขอใน app.js ส่ง dog_id มา; ตรวจว่าไม่ใช่หมาของตนเองก่อนบันทึก
                 const user = requireUser(req), body = await readBody(req), dog = dogRecord(body.dog_id);
                 if (dog.owner_id === user.id)
                     fail(400, 'ส่งคำขอถึงประกาศตัวเองไม่ได้');
@@ -321,12 +361,14 @@ async function startServer() {
                 return json(res, 200, { request });
             }
             if (route === '/api/requests/pending-count' && method === 'GET') {
+                // ส่งจำนวนคำขอที่เจ้าของประกาศยังไม่ได้ตอบ ไปแสดงบนเมนู
                 const user = requireUser(req);
                 const { count } = get(`SELECT COUNT(*) AS count FROM requests r JOIN dogs d ON d.id=r.dog_id
           WHERE d.owner_id=? AND r.status='pending'`, user.id);
                 return json(res, 200, { count });
             }
             if (route === '/api/requests' && method === 'GET') {
+                // ส่ง outgoing (เราขอคนอื่น) และ incoming (คนอื่นขอหมาเรา) ให้หน้าคำขอ
                 const user = requireUser(req);
                 const rows = all(`SELECT r.*,d.name AS dog_name,d.owner_id,u.name AS applicant_name,${dogIsReady} AS dog_ready
           FROM requests r JOIN dogs d ON d.id=r.dog_id JOIN users u ON u.id=r.applicant_id
@@ -335,6 +377,7 @@ async function startServer() {
             }
             match = route.match(/^\/api\/requests\/([^/]+)$/);
             if (match && method === 'PATCH') {
+                // เจ้าของประกาศเปลี่ยนสถานะคำขอ; ตรวจสิทธิ์และสถานะก่อน UPDATE
                 const user = requireUser(req), body = await readBody(req);
                 const row = get('SELECT r.*,d.owner_id FROM requests r JOIN dogs d ON d.id=r.dog_id WHERE r.id=?', match[1]);
                 if (!row || row.owner_id !== user.id)
@@ -342,6 +385,7 @@ async function startServer() {
                 if (!['accepted', 'declined', 'completed'].includes(body.status))
                     fail(400, 'สถานะไม่ถูกต้อง');
                 if (body.status === 'completed') {
+                    // ยืนยันส่งมอบใน transaction แล้วปิดคำขออื่นของหมาตัวเดียวกัน
                     db.exec('BEGIN IMMEDIATE');
                     try {
                         const result = run(`UPDATE requests SET status='completed' WHERE id=? AND (
@@ -371,6 +415,7 @@ async function startServer() {
             }
             // -----Backend: ห้องแชท ข้อความ และสิทธิ์ของคู่สนทนา-----
             if (route === '/api/conversations' && method === 'POST') {
+                // ปุ่มแชทส่ง dog_id มา; สร้างห้องกับเจ้าของหรือคืนห้องเดิมถ้ามีแล้ว
                 const user = requireUser(req), body = await readBody(req), dog = dogRecord(body.dog_id);
                 if (dog.owner_id === user.id)
                     fail(400, 'เริ่มแชทกับตัวเองไม่ได้');
@@ -378,6 +423,7 @@ async function startServer() {
                 return json(res, 200, { conversation: get('SELECT id FROM conversations WHERE dog_id=? AND visitor_id=?', dog.id, user.id) });
             }
             if (route === '/api/conversations' && method === 'GET') {
+                // refreshChat() รับรายชื่อห้องที่บัญชีนี้เป็นคู่สนทนาและข้อความล่าสุด
                 const user = requireUser(req);
                 const rows = all(`SELECT c.id,c.dog_id,c.visitor_id,d.owner_id,d.name AS dog_name,o.name AS owner_name,v.name AS visitor_name,
           (SELECT body FROM messages WHERE conversation_id=c.id ORDER BY id DESC LIMIT 1) AS last_message
@@ -387,6 +433,7 @@ async function startServer() {
             }
             match = route.match(/^\/api\/conversations\/([^/]+)\/messages$/);
             if (match && ['GET', 'POST'].includes(method)) {
+                // ตรวจว่าเป็นสมาชิกห้องก่อน; GET อ่านข้อความใหม่, POST บันทึกข้อความลง messages
                 const user = requireUser(req);
                 memberConversation(match[1], user);
                 if (method === 'GET') {
@@ -407,11 +454,13 @@ async function startServer() {
                 '/dogs.html': 'dogs', '/favorites.html': 'favorites', '/adopt.html': 'adopt', '/requests.html': 'requests', '/auth.html': url.searchParams.get('mode') === 'signup' ? 'signup' : 'login'
             };
             if (legacy[route]) {
+                // URL หน้าแบบเก่าเปลี่ยนทางไป hash ของหน้าใหม่ใน index.html
                 res.writeHead(302, { Location: '/#' + legacy[route] });
                 return res.end();
             }
             const localPhotoMatch = route.match(/^\/uploads\/dogs\/([A-Za-z0-9-]+\.(?:jpg|png|webp))$/i);
             if (localPhotoMatch && ['GET', 'HEAD'].includes(method)) {
+                // ส่งไฟล์รูปตกแต่ง/สายพันธุ์จาก uploads/dogs โดยรับเฉพาะชื่อไฟล์ที่ปลอดภัย
                 const fileName = localPhotoMatch[1];
                 const contentType = { '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' }[path.extname(fileName).toLowerCase()];
                 if (path.basename(fileName) !== fileName || !contentType)
@@ -430,12 +479,14 @@ async function startServer() {
                 '/': ['index.html', 'text/html'], '/index.html': ['index.html', 'text/html'], '/styles.css': ['styles.css', 'text/css'], '/app.js': ['app.js', 'text/javascript']
             };
             const file = staticFiles[route];
+            // เปิดให้โหลดเฉพาะ HTML/CSS/JS ที่ระบุไว้ ไม่เปิดไฟล์ SQLite ผ่านเว็บ
             if (!file || !['GET', 'HEAD'].includes(method))
                 fail(404, 'ไม่พบหน้านี้');
             res.writeHead(200, { 'Content-Type': `${file[1]}; charset=utf-8`, 'Cache-Control': 'no-cache' });
             res.end(method === 'HEAD' ? undefined : fs.readFileSync(path.join(__dirname, file[0])));
         }
         catch (error) {
+            // แปลงข้อผิดพลาดของ API เป็นคำตอบ JSON แทนการปล่อยให้เซิร์ฟเวอร์หยุด
             if (!error.status)
                 console.error(error);
             if (!res.headersSent)
@@ -445,11 +496,13 @@ async function startServer() {
         }
     });
     server.on('error', error => {
+        // ถ้าพอร์ตถูกใช้แล้ว แจ้งใน Terminal โดยไม่เปิดเซิร์ฟเวอร์ซ้ำ
         console.error(error.code === 'EADDRINUSE' ? 'พอร์ตถูกใช้อยู่ ลองตั้ง $env:PORT=3001 แล้วรันใหม่' : error.message);
         process.exitCode = 1;
     });
     server.listen(Number(process.env.PORT || 3107), process.env.HOST || '0.0.0.0', () => console.log(`JERNONG ready: http://${process.env.HOST || '0.0.0.0'}:${server.address().port}`));
     function shutdown() {
+        // เมื่อกด Ctrl+C ให้ปิด HTTP server และฐานข้อมูล SQLite อย่างเรียบร้อย
         server.close(() => {
             db.close();
             process.exit(0);
@@ -461,6 +514,7 @@ async function startServer() {
 }
 
 startServer().catch(error => {
+    // จับข้อผิดพลาดตอนเริ่มระบบ เช่น เปิดฐานข้อมูลไม่ได้
     console.error(error.message);
     process.exitCode = 1;
 });

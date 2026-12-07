@@ -1,10 +1,13 @@
 /* -----JERNONG: Browser JavaScript (Frontend)----- */
 // -----Frontend: ตัวช่วยเรียก backend และสถานะของเว็บไซต์-----
 async function startBrowser() {
+    // เริ่มระบบหน้าเว็บ: เตรียมข้อมูลที่ใช้ร่วมกัน ผูกปุ่ม/ฟอร์ม แล้วเลือกหน้าตาม URL
+    // escape แปลงอักขระพิเศษก่อนนำข้อความจากผู้ใช้ไปใส่ใน HTML
     const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
     }[c]));
     const state = {
+        // เก็บข้อมูลชั่วคราวของหน้าเว็บ; ข้อมูลจริงของบัญชีและประกาศอยู่ที่ backend
         user: null, dogs: [], favorites: new Set(), page: 'home', conversation: null, lastMessage: 0, routeVersion: 0, loadingChat: false
     };
     let nextRoute = '';
@@ -34,12 +37,15 @@ async function startBrowser() {
         }
     }
     function dogTraits(dog) {
+        // แปลงรายการนิสัยเป็น Set เพื่อเช็กตัวเลือกในหน้าค้นหาได้ง่าย
         return new Set(dog.traits || []);
     }
     function adoptionLabel(dog) {
+        // แยกสถานะระหว่างส่งมอบบ้านแล้วกับตอบรับคำขอแต่ยังไม่ส่งมอบ
         return dog.has_home ? 'น้องได้บ้านแล้ว' : 'ตอบรับคำขอแล้ว';
     }
     function age(months) {
+        // ฐานข้อมูลเก็บอายุเป็นเดือน แล้วแปลงเป็นคำที่อ่านง่ายบนหน้าเว็บ
         if (months < 12) {
             return months + " เดือน";
         }
@@ -51,12 +57,14 @@ async function startBrowser() {
         return years + " ขวบ " + remainingMonths + " เดือน";
     }
     function notice(message) {
+        // แสดงข้อความแจ้งเตือนชั่วคราว และเริ่มนับเวลาปิดข้อความใหม่ทุกครั้ง
         document.getElementById('app-status').textContent = message;
         document.getElementById('app-status').hidden = false;
         clearTimeout(toastTimer);
         toastTimer = setTimeout(() => document.getElementById('app-status').hidden = true, 6000);
     }
     async function api(path, options = {}) {
+        // ส่งคำขอแบบ JSON ไปที่ /api; cookie ของ session ถูกส่งไปด้วย
         let response;
         try {
             response = await fetch('/api' + path, {
@@ -74,6 +82,7 @@ async function startBrowser() {
             throw new Error('กรุณาเปิดเว็บผ่านเซิร์ฟเวอร์ node app.js');
         }
         if (!response.ok) {
+            // ถ้า backend ตอบเป็นข้อผิดพลาด ให้ส่งข้อความกลับไปยังฟอร์มหรือปุ่มที่เรียกใช้
             const error = new Error(data.error || 'ทำรายการไม่สำเร็จ');
             error.status = response.status;
             throw error;
@@ -81,6 +90,7 @@ async function startBrowser() {
         return data;
     }
     function needLogin() {
+        // หน้าที่ต้องใช้บัญชีจะจำหน้าปัจจุบันไว้ แล้วพาไปล็อกอินก่อน
         if (state.user)
             return true;
         nextRoute = location.hash;
@@ -89,8 +99,10 @@ async function startBrowser() {
         return false;
     }
     function bindForm(selector, callback) {
+        // ใช้ตัวจัดการเดียวกันกับหลายฟอร์ม: กันรีเฟรช ปิดปุ่มระหว่างส่ง และแสดงข้อผิดพลาด
         const form = document.querySelector(selector);
         form.addEventListener('submit', async (event) => {
+            // callback ของแต่ละฟอร์มเป็นตัวกำหนดว่าจะส่งข้อมูลอะไรไป backend
             event.preventDefault();
             const button = form.querySelector('[type="submit"]'), message = form.querySelector('.form-message');
             if (button.disabled)
@@ -112,15 +124,18 @@ async function startBrowser() {
     }
     // -----Frontend: โหลดประกาศน้องหมาจริงจาก backend-----
     async function loadDogs() {
+        // อ่านประกาศล่าสุดจาก backend มาเก็บใน state แล้วอัปเดตการ์ดหมาหน้าแรก
         const data = await api('/dogs');
         state.dogs = data.dogs;
         renderFeatured();
     }
     async function loadFavorites() {
+        // รายการโปรดผูกกับบัญชี; ถ้ายังไม่ล็อกอินให้ใช้รายการว่าง
         state.favorites = new Set(state.user ? (await api('/favorites')).ids : []);
         updateHearts();
     }
     function updateHearts() {
+        // เปลี่ยนรูปหัวใจและตัวเลขรายการโปรดให้ตรงกับข้อมูลใน state
         Array.from(document.querySelectorAll('[data-favorite]')).forEach(button => {
             const active = state.favorites.has(button.dataset.favorite);
             button.classList.toggle('is-favorite', active);
@@ -131,6 +146,7 @@ async function startBrowser() {
         Array.from(document.querySelectorAll('.favorite-count')).forEach(el => el.textContent = state.favorites.size ? `(${state.favorites.size})` : '');
     }
     async function toggleFavorite(id) {
+        // ส่ง PUT เพื่อบันทึก หรือ DELETE เพื่อเอาออก แล้วอัปเดตหน้าจอ
         if (!needLogin())
             return;
         const saved = state.favorites.has(id);
@@ -149,12 +165,14 @@ async function startBrowser() {
     const accountContainers = Array.from(document.querySelectorAll('.account,.account-links'));
     const originalAccounts = accountContainers.map(el => el.innerHTML);
     function renderAccounts() {
+        // ทุกหน้ามีส่วนหัวของตัวเอง จึงอัปเดตชื่อบัญชี/ปุ่มออกจากระบบทุกส่วนพร้อมกัน
         accountContainers.forEach((el, i) => {
             el.innerHTML = state.user ? `<a class="account-name" href="#profile/${encodeURIComponent(state.user.id)}" title="ดูโปรไฟล์ของฉัน">${escape(state.user.name)}</a><a href="#home" data-logout>LOG OUT</a>` : originalAccounts[i];
         });
     }
     // -----Frontend: อัปเดตบัญชีเมื่อมีการล็อกอินหรือออกจากระบบในแท็บอื่น-----
     async function syncUser() {
+        // ถาม backend ว่า cookie ปัจจุบันเป็นบัญชีใด เผื่อมีการล็อกอินในแท็บอื่น
         const user = (await api('/me')).user;
         if (user?.id === state.user?.id)
             return;
@@ -164,6 +182,7 @@ async function startBrowser() {
         resetChat();
     }
     function showAuth(mode) {
+        // แสดงเฉพาะฟอร์มล็อกอิน สมัครสมาชิก หรือข้อความลืมรหัสผ่านตามหน้าที่เลือก
         for (const name of ['login', 'signup', 'forgot'])
             document.querySelector('#' + name + '-form').hidden = name !== mode;
         Array.from(document.querySelectorAll('.auth-tab')).forEach(tab => {
@@ -175,6 +194,7 @@ async function startBrowser() {
     Array.from(document.querySelectorAll('[data-mode]')).forEach(button => button.addEventListener('click', () => location.hash = button.dataset.mode));
     for (const name of ['login', 'signup'])
         bindForm('#' + name + '-form', async (form, data) => {
+            // ตรวจข้อมูลสมัครสมาชิก แล้วส่งฟอร์มไปยัง API ที่ตรงกับชื่อหน้า
             const body = Object.fromEntries(data);
             if (name === 'signup' && body.password !== body.confirm)
                 throw new Error('รหัสผ่านกับการยืนยันไม่ตรงกัน');
@@ -185,6 +205,7 @@ async function startBrowser() {
             form.reset();
             form.querySelector('.form-message').textContent = '';
             const destination = nextRoute || '#home';
+            // ล็อกอินสำเร็จแล้วกลับไปหน้าที่ผู้ใช้พยายามเปิดก่อนหน้า
             nextRoute = '';
             location.hash = destination;
             notice('เข้าสู่ระบบแล้ว ยินดีต้อนรับ ' + state.user.name);
@@ -194,6 +215,7 @@ async function startBrowser() {
     });
     // -----Frontend: ค้นหา กรอง เรียงลำดับ และรายการโปรด-----
     function renderDogs() {
+        // อ่านค่าค้นหาและตัวกรองจากฟอร์ม แล้วคัดประกาศจาก state.dogs
         const query = document.getElementById('search-name').value.trim().toLocaleLowerCase('th'), sex = document.getElementById('filter-sex').value, selectedAge = document.getElementById('filter-age').value;
         const selectedSizes = Array.from(document.querySelectorAll('.filters input[name="size"]:checked')).map(el => el.value), traits = Array.from(document.querySelectorAll('.filters input[name="trait"]:checked')).map(el => el.value);
         const ready = Boolean(document.querySelector('.filters input[name="status"]:checked'));
@@ -202,6 +224,7 @@ async function startBrowser() {
             && (!selectedSizes.length || selectedSizes.includes(d.size)) && traits.every(t => dogTraits(d).has(t)) && (!ready || d.ready)
             && (state.page !== 'favorites' || state.favorites.has(d.id)));
         const sort = document.getElementById('sort-order').value;
+        // เรียงตามชื่อ อายุ หรือวันลงประกาศ ก่อนสร้างการ์ดหมาในหน้าเว็บ
         dogs.sort(function (firstDog, secondDog) {
             if (sort === 'name') {
                 return firstDog.name.localeCompare(secondDog.name, 'th');
@@ -222,6 +245,7 @@ async function startBrowser() {
         document.querySelector(selector).addEventListener('input', renderDogs);
     Array.from(document.querySelectorAll('.filters input')).forEach(el => el.addEventListener('change', renderDogs));
     function clearFilters() {
+        // คืนค่าตัวกรองทั้งหมดเป็นค่าเริ่มต้น แล้วแสดงรายการหมาใหม่
         document.getElementById('search-name').value = '';
         document.getElementById('filter-sex').value = 'all';
         document.getElementById('filter-age').value = 'all';
@@ -232,12 +256,14 @@ async function startBrowser() {
     document.getElementById('clear-filters').addEventListener('click', clearFilters);
     document.getElementById('reset-filters').addEventListener('click', clearFilters);
     document.getElementById('load-more').addEventListener('click', () => {
+        // เพิ่มจำนวนการ์ดที่แสดงครั้งละ 11 โดยยังใช้ผลค้นหาเดิม
         visibleLimit += 11;
         renderDogs();
     });
     // -----Frontend: หน้าแรกและการ์ดหมาแนะนำ คงโครงสร้างเดิม-----
     let featuredDogId = null;
     function renderFeatured(step = 0) {
+        // ใช้หมาที่ backend ระบุว่า ready เท่านั้น; step คือ -1/1 เมื่อกดลูกศร
         const readyDogs = state.dogs.filter(dog => dog.ready);
         const feature = document.querySelector('.feature');
         feature.hidden = readyDogs.length === 0;
@@ -245,6 +271,7 @@ async function startBrowser() {
             return;
         const currentIndex = Math.max(0, readyDogs.findIndex(dog => dog.id === featuredDogId));
         const nextIndex = (currentIndex + step + readyDogs.length) % readyDogs.length;
+        // เลือกหมาตัวถัดไปแบบวนกลับต้นรายการ และผูกลิงก์ไปหน้ารายละเอียดของ ID นั้น
         const dog = readyDogs[nextIndex];
         featuredDogId = dog.id;
         document.getElementById('feature-name').textContent = dog.name;
@@ -272,6 +299,7 @@ async function startBrowser() {
             breedSelect.insertBefore(new Option(link.querySelector('span').textContent.trim(), breed), otherBreedOption);
     });
     function toggleCustomBreed() {
+        // ถ้าเลือก “อื่น ๆ” จึงเปิดช่องให้กรอกสายพันธุ์เองและบังคับกรอก
         const isOther = breedSelect.value === 'other';
         customBreed.hidden = !isOther;
         customBreed.required = isOther;
@@ -279,6 +307,7 @@ async function startBrowser() {
     }
     breedSelect.addEventListener('change', toggleCustomBreed);
     document.getElementById('dog-photo').addEventListener('change', () => {
+        // อ่านไฟล์จากช่องเลือกรูป ตรวจชนิด/ขนาด แล้วแสดงตัวอย่างก่อนส่งฟอร์ม
         if (previewURL)
             URL.revokeObjectURL(previewURL);
         const file = document.getElementById('dog-photo').files[0];
@@ -295,6 +324,7 @@ async function startBrowser() {
         document.getElementById('photo-preview').hidden = false;
     });
     bindForm('#adopt-form', async (form, data) => {
+        // FormData มาจากช่องใน #adopt-form; ส่ง POST /api/dogs ไป server.js เพื่อบันทึกประกาศ
         if (!needLogin())
             return;
         if (breedSelect.value === 'other') {
@@ -306,6 +336,7 @@ async function startBrowser() {
         if (!file)
             throw new Error('กรุณาเลือกรูปน้องหมา');
         const photo = await new Promise((resolve, reject) => {
+            // FileReader แปลงไฟล์รูปเป็น Data URL เพื่อแนบไปใน JSON; backend จะบันทึกเป็นไฟล์รูป
             const reader = new FileReader();
             reader.onload = () => resolve(reader.result);
             reader.onerror = () => reject(new Error('อ่านรูปไม่สำเร็จ'));
@@ -315,6 +346,7 @@ async function startBrowser() {
             ...Object.fromEntries(data), months: Number(data.get('months')), consent: data.get('consent') === 'on', traits: data.getAll('traits'), photo
         };
         const result = await api('/dogs', { method: 'POST', body });
+        // backend ตอบ ID ประกาศกลับมา จึงโหลดรายการใหม่และพาไปหน้ารายละเอียดตัวที่เพิ่งลง
         await loadDogs();
         featuredDogId = result.id;
         renderFeatured();
@@ -327,12 +359,14 @@ async function startBrowser() {
     });
     // -----Frontend: รายละเอียดน้องหมา ส่งคำขอ และเริ่มบทสนทนา-----
     function renderDetail(id) {
+        // id มาจาก #detail/<id>; ค้นหมาที่โหลดจาก GET /api/dogs แล้วแสดงข้อมูลจริง
         const dog = state.dogs.find(d => d.id === id), container = document.getElementById('dog-detail');
         if (!dog) {
             container.innerHTML = '<p>ไม่พบประกาศนี้ <a href="#dogs">กลับไปค้นหาน้องหมา</a></p>';
             return;
         }
         const owned = state.user?.id === dog.owner_id;
+        // เจ้าของเห็นลิงก์ดูคำขอ ส่วนคนอื่นส่งคำขอ/เริ่มแชทได้เมื่อกดปุ่ม
         const requestAction = dog.ready ? `<button class="button button-peach detail-request" data-request="${escape(dog.id)}">ส่งคำขอรับเลี้ยง</button>` : '';
         const adoptionStatus = !dog.ready ? `<p>${adoptionLabel(dog)}</p>` : '';
         const traits = [...dogTraits(dog)].filter(trait => traitLabels[trait]).map(trait => escape(traitLabels[trait]));
@@ -360,12 +394,14 @@ async function startBrowser() {
         updateHearts();
     }
     async function renderProfile(id, version) {
+        // ขอ GET /api/profiles/<id> เพื่ออ่านชื่อเจ้าของและประกาศของเขาจาก backend
         const overview = document.getElementById('profile-overview'), posts = document.getElementById('profile-posts');
         overview.hidden = true;
         posts.replaceChildren();
         document.getElementById('profile-status').textContent = 'กำลังโหลดโปรไฟล์…';
         try {
             const { profile, dogs } = await api('/profiles/' + encodeURIComponent(id));
+            // ถ้าผู้ใช้เปลี่ยนหน้าไประหว่างรอข้อมูล จะไม่วาดผลของหน้าเก่าทับหน้าใหม่
             if (version !== state.routeVersion)
                 return;
             document.getElementById('profile-name').textContent = profile.name;
@@ -394,6 +430,7 @@ async function startBrowser() {
         return badge;
     });
     function updateRequestBadges(count) {
+        // count มาจาก GET /api/requests/pending-count หรือรายการคำขอที่โหลดมา
         for (const badge of requestBadges) {
             badge.hidden = count === 0;
             badge.textContent = count;
@@ -401,6 +438,7 @@ async function startBrowser() {
         }
     }
     function requestActions(request) {
+        // คืน HTML ปุ่มที่เจ้าของประกาศกดได้ตามสถานะคำขอแต่ละรายการ
         const id = escape(request.id);
         if (request.status === 'pending') {
             return `${request.dog_ready ? `<button class="button button-peach" data-request-id="${id}" data-status="accepted">ตอบรับ</button>` : ''}
@@ -417,6 +455,7 @@ async function startBrowser() {
     }
     const requestMarkup = {};
     function renderRequests(data) {
+        // data มาจาก GET /api/requests: outgoing คือคำขอที่เราส่ง, incoming คือคำขอที่ได้รับ
         const rows = [...data.outgoing, ...data.incoming];
         document.getElementById('total-requests').textContent = rows.length;
         document.getElementById('pending-requests').textContent = rows.filter(r => r.status === 'pending').length;
@@ -439,6 +478,7 @@ async function startBrowser() {
     }
     let requestRefreshVersion = 0;
     async function refreshRequestMenu(reportError = false) {
+        // ขณะอยู่หน้าคำขอ โหลดรายการเต็ม; หน้าอื่นโหลดเฉพาะตัวเลขคำขอค้างพิจารณา
         const version = ++requestRefreshVersion;
         if (!state.user) {
             updateRequestBadges(0);
@@ -464,6 +504,7 @@ async function startBrowser() {
     }
     // -----Frontend: แชทกับผู้ดูแลจริง อัปเดตข้อความทุก 3 วินาที-----
     function resetChat(id = null) {
+        // เลือก/ยกเลิกห้องแชทและล้างข้อความเก่า ก่อนโหลดข้อความของห้องใหม่
         state.conversation = id;
         state.lastMessage = 0;
         document.getElementById('chat-messages').replaceChildren();
@@ -474,6 +515,7 @@ async function startBrowser() {
         document.getElementById('chat-status').textContent = '';
     }
     async function refreshChat() {
+        // GET /api/conversations อ่านรายชื่อห้อง แล้ว GET /messages?after=<id> เอาเฉพาะข้อความใหม่
         if (state.loadingChat || state.page !== 'chat' || !state.user)
             return;
         state.loadingChat = true;
@@ -492,6 +534,7 @@ async function startBrowser() {
             }
             document.getElementById('chat-title').textContent = `${conversation.other_name} · น้อง${conversation.dog_name}`;
             const result = await api('/conversations/' + encodeURIComponent(id) + '/messages?after=' + state.lastMessage);
+            // routeVersion กันผลลัพธ์จากห้อง/หน้าเก่ามาแสดงหลังผู้ใช้เปลี่ยนหน้า
             if (version !== state.routeVersion || id !== state.conversation)
                 return;
             const panel = document.getElementById('chat-messages'), atBottom = panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 60;
@@ -519,6 +562,7 @@ async function startBrowser() {
         }
     }
     document.getElementById('chat-form').addEventListener('submit', async (event) => {
+        // อ่านข้อความจาก #message-input แล้ว POST ไป backend; ส่งสำเร็จค่อยล้างช่องพิมพ์
         event.preventDefault();
         const input = document.getElementById('message-input'), button = document.querySelector('#chat-form button'), id = state.conversation, body = input.value.trim();
         if (!id || !body || button.disabled)
@@ -544,14 +588,17 @@ async function startBrowser() {
         }
     });
     setInterval(() => {
+        // ถ้าหน้าเว็บยังเปิดอยู่ ให้ดึงข้อความใหม่ทุก 3 วินาที
         if (!document.hidden)
             refreshChat();
     }, 3000);
     setInterval(() => {
+        // อัปเดตป้ายจำนวนคำขอรอพิจารณาทุก 10 วินาที
         if (!document.hidden)
             refreshRequestMenu();
     }, 10000);
     document.addEventListener('visibilitychange', () => {
+        // กลับมาที่แท็บนี้แล้วดึงแชทกับคำขอใหม่ทันที
         if (!document.hidden) {
             refreshChat();
             refreshRequestMenu();
@@ -559,6 +606,7 @@ async function startBrowser() {
     });
     // -----Frontend: ปุ่มทำงานร่วมทุกหน้า-----
     document.addEventListener('click', async (event) => {
+        // จับปุ่มที่สร้างจากข้อมูลทีหลังด้วย data-* แล้วส่งคำขอตามชนิดปุ่ม
         const button = event.target.closest('[data-favorite],[data-logout],[data-request],[data-chat-dog],[data-conversation],[data-request-id]');
         if (!button)
             return;
@@ -582,17 +630,20 @@ async function startBrowser() {
                 notice('ออกจากระบบแล้ว');
             }
             else if (button.dataset.request && needLogin()) {
+                // POST /api/requests ให้ backend บันทึกคำขอของผู้ใช้ต่อหมาตัวนี้
                 await api('/requests', { method: 'POST', body: { dog_id: button.dataset.request } });
                 notice('ส่งคำขอรับเลี้ยงแล้ว');
                 location.hash = 'requests';
             }
             else if (button.dataset.chatDog && needLogin()) {
+                // POST /api/conversations คืน ID ห้องเดิมหรือสร้างห้องใหม่กับเจ้าของหมา
                 const data = await api('/conversations', { method: 'POST', body: { dog_id: button.dataset.chatDog } });
                 location.hash = 'chat/' + data.conversation.id;
             }
             else if (button.dataset.conversation)
                 location.hash = 'chat/' + button.dataset.conversation;
             else if (button.dataset.requestId) {
+                // เจ้าของกดตอบรับ/ปฏิเสธ/ส่งมอบ ส่ง PATCH ไปอัปเดตสถานะใน SQLite
                 const status = button.dataset.status;
                 await api('/requests/' + button.dataset.requestId, { method: 'PATCH', body: { status } });
                 await refreshRequestMenu(true);
@@ -609,16 +660,19 @@ async function startBrowser() {
     // -----Frontend: แอนิเมชันเลื่อนขึ้นแบบ modal sheet เมื่อกดเมนู navigation-----
     let animateNavigation = false;
     document.addEventListener('click', event => {
+        // กดลิงก์เมนูหลักแล้วจำไว้ เพื่อใส่แอนิเมชันตอนเปลี่ยนหน้า
         const link = event.target.closest('[data-page] nav a[href^="#"]');
         if (link && event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && link.hash !== location.hash)
             animateNavigation = true;
     });
     document.addEventListener('animationend', event => {
+        // เมื่อแอนิเมชันจบ เอาคลาสออกเพื่อให้รอบถัดไปเริ่มใหม่ได้
         if (event.animationName === 'navigationSheetIn')
             event.target.classList.remove('nav-sheet-enter');
     });
     // -----Frontend: เปลี่ยนหน้าใน HTML เดียว โดยใช้คลาสและดีไซน์เดิม-----
     async function route() {
+        // อ่าน hash เช่น #dogs?breed=Beagle หรือ #detail/<id> เพื่อเลือกหน้าที่แสดงใน HTML เดียว
         const version = ++state.routeVersion;
         const [path, query = ''] = (location.hash.slice(1) || 'home').split('?'), [name, id] = path.split('/');
         const page = ['home', 'dogs', 'favorites', 'adopt', 'login', 'signup', 'forgot', 'requests', 'detail', 'profile', 'chat'].includes(name) ? name : 'home';
@@ -633,6 +687,7 @@ async function startBrowser() {
             return;
         if ((['adopt', 'favorites', 'requests', 'chat'].includes(page) || (page === 'profile' && !id)) && !needLogin())
             return;
+        // ซ่อนหน้าอื่น อัปเดตเมนู/ชื่อแท็บ และโหลดข้อมูลเฉพาะหน้าที่กำลังเปิด
         state.page = page;
         refreshRequestMenu(page === 'requests');
         const visible = ['login', 'signup', 'forgot'].includes(page) ? 'auth' : page === 'favorites' ? 'dogs' : page;
@@ -687,6 +742,7 @@ async function startBrowser() {
     }
     // -----Frontend: เปิดเว็บไซต์และโหลดบัญชีจาก session ของ backend-----
     try {
+        // เปิดเว็บครั้งแรก: ตรวจ session จาก /api/me แล้วโหลดประกาศกับรายการโปรด
         state.user = (await api('/me')).user;
         await Promise.all([loadDogs(), loadFavorites()]);
     }
@@ -698,6 +754,7 @@ async function startBrowser() {
     renderDogs();
     window.addEventListener('hashchange', route);
     window.addEventListener('focus', () => {
+        // กลับมาที่หน้าคำขอแล้วโหลดใหม่ เผื่อมีคนตอบรับระหว่างสลับหน้าต่าง
         if (state.page === 'requests')
             route();
     });
