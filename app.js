@@ -1,416 +1,4 @@
-/* -----JERNONG: รวม JavaScript ทั้งหน้าเว็บและ backend ในไฟล์เดียว----- */
-// รันด้วย node app.js เพื่อเปิดเซิร์ฟเวอร์ ส่วนเบราว์เซอร์ทำงานใน startBrowser เท่านั้น
-if (typeof window === 'undefined') {
-    startServer().catch(error => {
-        console.error(error.message);
-        process.exitCode = 1;
-    });
-}
-else {
-    window.addEventListener('DOMContentLoaded', startBrowser);
-}
-// -----Backend: เซิร์ฟเวอร์ ฐานข้อมูล และการตรวจข้อมูล-----
-async function startServer() {
-    const http = require('node:http');
-    const fs = require('node:fs');
-    const path = require('node:path');
-    const crypto = require('node:crypto');
-    const { promisify } = require('node:util');
-    const scrypt = promisify(crypto.scrypt);
-    const { DatabaseSync } = require('node:sqlite');
-    const dataDirectory = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
-    fs.mkdirSync(dataDirectory, { recursive: true });
-    const db = new DatabaseSync(path.join(dataDirectory, 'jernong.sqlite'));
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
-    CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),expires INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS dogs(id TEXT PRIMARY KEY,owner_id TEXT NOT NULL REFERENCES users(id),name TEXT NOT NULL,breed TEXT NOT NULL,sex TEXT NOT NULL,months INTEGER NOT NULL,size TEXT NOT NULL,location TEXT NOT NULL,description TEXT NOT NULL,contact TEXT NOT NULL,photo TEXT NOT NULL,created_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS dog_traits(dog_id TEXT NOT NULL REFERENCES dogs(id) ON DELETE CASCADE,trait TEXT NOT NULL,PRIMARY KEY(dog_id,trait));
-    CREATE TABLE IF NOT EXISTS favorites(user_id TEXT NOT NULL REFERENCES users(id),dog_id TEXT NOT NULL,PRIMARY KEY(user_id,dog_id));
-    CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,dog_id TEXT NOT NULL REFERENCES dogs(id),visitor_id TEXT NOT NULL REFERENCES users(id),created_at INTEGER NOT NULL,UNIQUE(dog_id,visitor_id));
-    CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id TEXT NOT NULL REFERENCES conversations(id),sender_id TEXT NOT NULL REFERENCES users(id),body TEXT NOT NULL,created_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,dog_id TEXT NOT NULL REFERENCES dogs(id),applicant_id TEXT NOT NULL REFERENCES users(id),status TEXT NOT NULL DEFAULT 'pending',created_at INTEGER NOT NULL,UNIQUE(dog_id,applicant_id));`);
-    const run = (sql, ...params) => db.prepare(sql).run(...params);
-    const get = (sql, ...params) => db.prepare(sql).get(...params);
-    const all = (sql, ...params) => db.prepare(sql).all(...params);
-    const fail = (status, message) => {
-        const error = new Error(message);
-        error.status = status;
-        throw error;
-    };
-    function textField(value, label, max = 100, min = 1) {
-        if (typeof value !== 'string' || value.trim().length < min || value.trim().length > max)
-            fail(400, `${label}ต้องมี ${min}–${max} ตัวอักษร`);
-        return value.trim();
-    }
-    function passwordField(value) {
-        if (typeof value !== 'string' || value.length < 8 || value.length > 128)
-            fail(400, 'รหัสผ่านต้องมี 8–128 ตัวอักษร');
-        return value;
-    }
-    async function passwordHash(value, salt = crypto.randomBytes(16).toString('hex')) {
-        return `${salt}:${(await scrypt(value, salt, 64)).toString('hex')}`;
-    }
-    const tokenHash = token => crypto.createHash('sha256').update(token).digest('hex');
-    function cookieToken(req) {
-        return (req.headers.cookie || '').split(';').map(part => part.trim()).find(part => part.startsWith('jernong_session='))?.slice(16) || '';
-    }
-    function currentUser(req) {
-        return get('SELECT u.id,u.name,u.email FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token=? AND s.expires>?', tokenHash(cookieToken(req)), Date.now()) || null;
-    }
-    function requireUser(req) {
-        const user = currentUser(req);
-        if (!user)
-            fail(401, 'กรุณาเข้าสู่ระบบก่อน');
-        return user;
-    }
-    function setSession(res, userId) {
-        const token = crypto.randomBytes(32).toString('hex');
-        run('DELETE FROM sessions WHERE expires<?', Date.now());
-        run('INSERT INTO sessions VALUES(?,?,?)', tokenHash(token), userId, Date.now() + 7 * 86400000);
-        res.setHeader('Set-Cookie', `jernong_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800${process.env.COOKIE_SECURE === '1' ? '; Secure' : ''}`);
-    }
-    async function readBody(req) {
-        if (!(req.headers['content-type'] || '').startsWith('application/json'))
-            fail(415, 'ต้องส่งข้อมูลแบบ JSON');
-        let size = 0;
-        const chunks = [];
-        for await (const chunk of req) {
-            size += chunk.length;
-            if (size > 4500000)
-                fail(413, 'ข้อมูลใหญ่เกินไป กรุณาใช้รูปไม่เกิน 3 MB');
-            chunks.push(chunk);
-        }
-        try {
-            const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            if (!data || Array.isArray(data) || typeof data !== 'object')
-                throw Error();
-            return data;
-        }
-        catch {
-            fail(400, 'รูปแบบข้อมูลไม่ถูกต้อง');
-        }
-    }
-    function photoField(value) {
-        const match = typeof value === 'string' && value.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
-        if (!match)
-            fail(400, 'กรุณาเลือกรูป JPEG, PNG หรือ WebP');
-        const bytes = Buffer.from(match[2], 'base64');
-        const valid = match[1] === 'jpeg' ? bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 : match[1] === 'png' ? bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
-        if (!valid || !bytes.length || bytes.length > 3 * 1024 * 1024)
-            fail(400, 'ไฟล์รูปไม่ถูกต้องหรือใหญ่เกิน 3 MB');
-        return value;
-    }
-    function dogRecord(id) {
-        if (typeof id !== 'string')
-            fail(400, 'รหัสประกาศไม่ถูกต้อง');
-        const dog = get('SELECT * FROM dogs WHERE id=?', id);
-        if (!dog)
-            fail(404, 'ไม่พบประกาศน้องหมา');
-        return dog;
-    }
-    function memberConversation(id, user) {
-        const row = get('SELECT c.*,d.owner_id,d.name AS dog_name FROM conversations c JOIN dogs d ON d.id=c.dog_id WHERE c.id=?', id);
-        if (!row || ![row.owner_id, row.visitor_id].includes(user.id))
-            fail(404, 'ไม่พบบทสนทนา');
-        return row;
-    }
-    const dogSelect = 'SELECT d.id,d.owner_id,d.name,d.breed,d.sex,d.months,d.size,d.location,d.description,d.created_at,u.name AS owner_name FROM dogs d JOIN users u ON u.id=d.owner_id';
-    const allowedTraits = new Set(['friendly', 'people', 'independent', 'active', 'calm']);
-    const dogIsReady = "NOT EXISTS (SELECT 1 FROM requests AS accepted WHERE accepted.dog_id=d.id AND accepted.status IN ('accepted','completed'))";
-    const dogHasHome = "EXISTS (SELECT 1 FROM requests AS adoption WHERE adoption.dog_id=d.id AND adoption.status='completed')";
-    function listDogs(ownerId) {
-        const where = ownerId === undefined ? '' : ' WHERE d.owner_id=?';
-        const params = ownerId === undefined ? [] : [ownerId];
-        const dogs = all(`SELECT d.*, ${dogIsReady} AS ready, ${dogHasHome} AS has_home,
-      (SELECT json_group_array(trait) FROM dog_traits WHERE dog_id=d.id) AS traits
-      FROM (${dogSelect}) AS d${where} ORDER BY d.created_at DESC`, ...params);
-        return dogs.map(d => ({
-            ...d, photo: `/api/dogs/${d.id}/photo`, traits: JSON.parse(d.traits), ready: Boolean(d.ready), has_home: Boolean(d.has_home)
-        }));
-    }
-    const attempts = new Map();
-    function throttle(req, action, limit) {
-        const now = Date.now(), key = `${req.socket.remoteAddress}:${action}`;
-        let bucket = attempts.get(key);
-        if (!bucket || bucket.until < now) {
-            bucket = { count: 0, until: now + 60000 };
-            attempts.set(key, bucket);
-        }
-        if (++bucket.count > limit)
-            fail(429, 'ทำรายการบ่อยเกินไป กรุณารอสักครู่');
-        if (attempts.size > 10000)
-            for (const [k, v] of attempts)
-                if (v.until < now)
-                    attempts.delete(k);
-    }
-    function json(res, status, data) {
-        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify(data));
-    }
-    const server = http.createServer(async (req, res) => {
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Referrer-Policy', 'same-origin');
-        res.setHeader('X-Frame-Options', 'DENY');
-        try {
-            const url = new URL(req.url, 'http://localhost');
-            const route = url.pathname, method = req.method;
-            if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method))
-                fail(405, 'ไม่รองรับคำสั่งนี้');
-            if (!['GET', 'HEAD'].includes(method)) {
-                if (req.headers.origin) {
-                    let origin;
-                    try {
-                        origin = new URL(req.headers.origin);
-                    }
-                    catch {
-                        fail(403, 'ต้นทางไม่ถูกต้อง');
-                    }
-                    if (origin.host !== req.headers.host)
-                        fail(403, 'ไม่อนุญาตการส่งข้อมูลจากเว็บอื่น');
-                }
-                if (req.headers['sec-fetch-site'] === 'cross-site')
-                    fail(403, 'ไม่อนุญาตการส่งข้อมูลจากเว็บอื่น');
-            }
-            // -----Backend: สมัครสมาชิก ล็อกอิน ล็อกเอาต์ และตรวจบัญชี-----
-            if (route === '/api/health' && method === 'GET')
-                return json(res, 200, { ok: true });
-            if (route === '/api/me' && method === 'GET')
-                return json(res, 200, { user: currentUser(req) });
-            if (route === '/api/signup' && method === 'POST') {
-                throttle(req, 'signup', 15);
-                const body = await readBody(req);
-                const name = textField(body.name, 'ชื่อ', 80), email = textField(body.email, 'อีเมล', 254).toLowerCase(), password = passwordField(body.password);
-                if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
-                    fail(400, 'อีเมลไม่ถูกต้อง');
-                if (body.confirm !== password)
-                    fail(400, 'รหัสผ่านกับการยืนยันไม่ตรงกัน');
-                const hashed = await passwordHash(password);
-                if (get('SELECT id FROM users WHERE email=?', email))
-                    fail(409, 'อีเมลนี้สมัครสมาชิกแล้ว');
-                const user = {
-                    id: crypto.randomUUID(), name, email
-                };
-                run('INSERT INTO users VALUES(?,?,?,?)', user.id, name, email, hashed);
-                setSession(res, user.id);
-                return json(res, 201, { user });
-            }
-            if (route === '/api/login' && method === 'POST') {
-                throttle(req, 'login', 20);
-                const body = await readBody(req);
-                const email = textField(body.email, 'อีเมล', 254).toLowerCase(), password = passwordField(body.password);
-                const row = get('SELECT * FROM users WHERE email=?', email);
-                const stored = row?.password || '00000000000000000000000000000000:' + '0'.repeat(128);
-                const hashed = await passwordHash(password, stored.split(':')[0]);
-                if (!crypto.timingSafeEqual(Buffer.from(stored), Buffer.from(hashed)) || !row)
-                    fail(401, 'อีเมลหรือรหัสผ่านไม่ถูกต้อง');
-                setSession(res, row.id);
-                return json(res, 200, { user: {
-                        id: row.id, name: row.name, email: row.email
-                    } });
-            }
-            if (route === '/api/logout' && method === 'POST') {
-                run('DELETE FROM sessions WHERE token=?', tokenHash(cookieToken(req)));
-                res.setHeader('Set-Cookie', 'jernong_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
-                return json(res, 200, { ok: true });
-            }
-            const profileMatch = route.match(/^\/api\/profiles\/([a-f0-9-]+)$/);
-            if (profileMatch && method === 'GET') {
-                const profile = get('SELECT id,name FROM users WHERE id=?', profileMatch[1]);
-                if (!profile)
-                    fail(404, 'ไม่พบโปรไฟล์นี้');
-                return json(res, 200, { profile, dogs: listDogs(profile.id) });
-            }
-            // -----Backend: ประกาศหาบ้านและรูปน้องหมา-----
-            if (route === '/api/dogs' && method === 'GET')
-                return json(res, 200, { dogs: listDogs() });
-            if (route === '/api/dogs' && method === 'POST') {
-                const user = requireUser(req);
-                throttle(req, 'post', 20);
-                const body = await readBody(req);
-                const name = textField(body.name, 'ชื่อน้องหมา', 80), breed = textField(body.breed || 'พันธุ์ผสม', 'สายพันธุ์', 80);
-                const location = textField(body.location, 'จังหวัด', 100), description = textField(body.description, 'รายละเอียด', 3000, 10), contact = textField(body.contact, 'ข้อมูลติดต่อ', 254);
-                if (!['male', 'female'].includes(body.sex) || !['small', 'medium', 'large'].includes(body.size))
-                    fail(400, 'กรุณาเลือกเพศและขนาดตัว');
-                if (!Number.isInteger(body.months) || body.months < 0 || body.months > 360)
-                    fail(400, 'อายุต้องเป็นจำนวนเต็ม 0–360 เดือน');
-                if (body.consent !== true)
-                    fail(400, 'กรุณายืนยันสิทธิ์ในข้อมูลและรูปภาพ');
-                const traits = body.traits === undefined ? [] : body.traits;
-                if (!Array.isArray(traits) || traits.length > allowedTraits.size || traits.some(trait => !allowedTraits.has(trait)))
-                    fail(400, 'แท็กนิสัยไม่ถูกต้อง');
-                const photo = photoField(body.photo), id = crypto.randomUUID();
-                db.exec('BEGIN IMMEDIATE');
-                try {
-                    run('INSERT INTO dogs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', id, user.id, name, breed, body.sex, body.months, body.size, location, description, contact, photo, Date.now());
-                    for (const trait of new Set(traits))
-                        run('INSERT INTO dog_traits VALUES(?,?)', id, trait);
-                    db.exec('COMMIT');
-                }
-                catch (error) {
-                    db.exec('ROLLBACK');
-                    throw error;
-                }
-                return json(res, 201, { id });
-            }
-            let match = route.match(/^\/api\/dogs\/([^/]+)\/photo$/);
-            if (match && method === 'GET') {
-                const dog = dogRecord(match[1]), parts = dog.photo.match(/^data:(image\/[a-z]+);base64,(.+)$/);
-                res.writeHead(200, { 'Content-Type': parts[1], 'Cache-Control': 'public,max-age=86400' });
-                return res.end(Buffer.from(parts[2], 'base64'));
-            }
-            // -----Backend: รายการโปรดผูกกับบัญชีผู้ใช้-----
-            if (route === '/api/favorites' && method === 'GET') {
-                const user = requireUser(req);
-                return json(res, 200, { ids: all('SELECT dog_id FROM favorites WHERE user_id=?', user.id).map(r => r.dog_id) });
-            }
-            match = route.match(/^\/api\/favorites\/([^/]+)$/);
-            if (match && ['PUT', 'DELETE'].includes(method)) {
-                const user = requireUser(req), id = match[1];
-                if (!/^sample-(?:[1-9]|10|11)$/.test(id))
-                    dogRecord(id);
-                if (method === 'PUT')
-                    run('INSERT OR IGNORE INTO favorites VALUES(?,?)', user.id, id);
-                else
-                    run('DELETE FROM favorites WHERE user_id=? AND dog_id=?', user.id, id);
-                return json(res, 200, { ok: true });
-            }
-            // -----Backend: คำขอรับเลี้ยงและการตอบรับของเจ้าของประกาศ-----
-            if (route === '/api/requests' && method === 'POST') {
-                const user = requireUser(req), body = await readBody(req), dog = dogRecord(body.dog_id);
-                if (dog.owner_id === user.id)
-                    fail(400, 'ส่งคำขอถึงประกาศตัวเองไม่ได้');
-                run(`INSERT INTO requests(id,dog_id,applicant_id,created_at)
-          SELECT ?,d.id,?,? FROM dogs AS d WHERE d.id=? AND ${dogIsReady}
-          ON CONFLICT(dog_id,applicant_id) DO NOTHING`, crypto.randomUUID(), user.id, Date.now(), dog.id);
-                const request = get('SELECT * FROM requests WHERE dog_id=? AND applicant_id=?', dog.id, user.id);
-                if (!request)
-                    fail(409, 'ประกาศนี้ปิดรับคำขอแล้ว');
-                return json(res, 200, { request });
-            }
-            if (route === '/api/requests/pending-count' && method === 'GET') {
-                const user = requireUser(req);
-                const { count } = get(`SELECT COUNT(*) AS count FROM requests r JOIN dogs d ON d.id=r.dog_id
-          WHERE d.owner_id=? AND r.status='pending'`, user.id);
-                return json(res, 200, { count });
-            }
-            if (route === '/api/requests' && method === 'GET') {
-                const user = requireUser(req);
-                const rows = all(`SELECT r.*,d.name AS dog_name,d.owner_id,u.name AS applicant_name,${dogIsReady} AS dog_ready
-          FROM requests r JOIN dogs d ON d.id=r.dog_id JOIN users u ON u.id=r.applicant_id
-          WHERE r.applicant_id=? OR d.owner_id=? ORDER BY r.created_at DESC`, user.id, user.id);
-                return json(res, 200, { outgoing: rows.filter(r => r.applicant_id === user.id), incoming: rows.filter(r => r.owner_id === user.id) });
-            }
-            match = route.match(/^\/api\/requests\/([^/]+)$/);
-            if (match && method === 'PATCH') {
-                const user = requireUser(req), body = await readBody(req);
-                const row = get('SELECT r.*,d.owner_id FROM requests r JOIN dogs d ON d.id=r.dog_id WHERE r.id=?', match[1]);
-                if (!row || row.owner_id !== user.id)
-                    fail(404, 'ไม่พบคำขอ');
-                if (!['accepted', 'declined', 'completed'].includes(body.status))
-                    fail(400, 'สถานะไม่ถูกต้อง');
-                if (body.status === 'completed') {
-                    db.exec('BEGIN IMMEDIATE');
-                    try {
-                        const result = run(`UPDATE requests SET status='completed' WHERE id=? AND (
-              status='completed' OR (status='accepted' AND NOT EXISTS (
-                SELECT 1 FROM requests WHERE dog_id=? AND status='completed'
-              ))
-            )`, row.id, row.dog_id);
-                        if (!result.changes)
-                            fail(409, 'คำขอนี้ยังยืนยันการส่งมอบไม่ได้');
-                        run("UPDATE requests SET status='closed' WHERE dog_id=? AND status IN ('pending','accepted')", row.dog_id);
-                        db.exec('COMMIT');
-                    }
-                    catch (error) {
-                        db.exec('ROLLBACK');
-                        throw error;
-                    }
-                }
-                else {
-                    const result = run(`UPDATE requests SET status=? WHERE id=? AND status NOT IN ('completed','closed') AND (
-            ?='declined' OR NOT EXISTS (
-              SELECT 1 FROM requests AS accepted WHERE accepted.dog_id=? AND accepted.status IN ('accepted','completed') AND accepted.id<>?
-            ))`, body.status, row.id, body.status, row.dog_id, row.id);
-                    if (!result.changes)
-                        fail(409, 'คำขอนี้อัปเดตไม่ได้แล้ว กรุณาดูสถานะล่าสุด');
-                }
-                return json(res, 200, { ok: true });
-            }
-            // -----Backend: ห้องแชท ข้อความ และสิทธิ์ของคู่สนทนา-----
-            if (route === '/api/conversations' && method === 'POST') {
-                const user = requireUser(req), body = await readBody(req), dog = dogRecord(body.dog_id);
-                if (dog.owner_id === user.id)
-                    fail(400, 'เริ่มแชทกับตัวเองไม่ได้');
-                run('INSERT OR IGNORE INTO conversations VALUES(?,?,?,?)', crypto.randomUUID(), dog.id, user.id, Date.now());
-                return json(res, 200, { conversation: get('SELECT id FROM conversations WHERE dog_id=? AND visitor_id=?', dog.id, user.id) });
-            }
-            if (route === '/api/conversations' && method === 'GET') {
-                const user = requireUser(req);
-                const rows = all(`SELECT c.id,c.dog_id,c.visitor_id,d.owner_id,d.name AS dog_name,o.name AS owner_name,v.name AS visitor_name,
-          (SELECT body FROM messages WHERE conversation_id=c.id ORDER BY id DESC LIMIT 1) AS last_message
-          FROM conversations c JOIN dogs d ON d.id=c.dog_id JOIN users o ON o.id=d.owner_id JOIN users v ON v.id=c.visitor_id
-          WHERE c.visitor_id=? OR d.owner_id=? ORDER BY COALESCE((SELECT MAX(created_at) FROM messages WHERE conversation_id=c.id),c.created_at) DESC`, user.id, user.id);
-                return json(res, 200, { conversations: rows.map(r => ({ ...r, other_name: r.owner_id === user.id ? r.visitor_name : r.owner_name })) });
-            }
-            match = route.match(/^\/api\/conversations\/([^/]+)\/messages$/);
-            if (match && ['GET', 'POST'].includes(method)) {
-                const user = requireUser(req);
-                memberConversation(match[1], user);
-                if (method === 'GET') {
-                    const after = Number(url.searchParams.get('after') || 0);
-                    if (!Number.isSafeInteger(after) || after < 0)
-                        fail(400, 'ตำแหน่งข้อความไม่ถูกต้อง');
-                    return json(res, 200, { messages: all('SELECT id,sender_id,body,created_at FROM messages WHERE conversation_id=? AND id>? ORDER BY id LIMIT 200', match[1], after) });
-                }
-                throttle(req, 'message', 80);
-                const body = await readBody(req), message = textField(body.body, 'ข้อความ', 2000);
-                const result = run('INSERT INTO messages(conversation_id,sender_id,body,created_at) VALUES(?,?,?,?)', match[1], user.id, message, Date.now());
-                return json(res, 201, { message: get('SELECT id,sender_id,body,created_at FROM messages WHERE id=?', Number(result.lastInsertRowid)) });
-            }
-            // -----Backend: ให้บริการเฉพาะไฟล์หน้าเว็บ ไม่เปิดฐานข้อมูลให้ดาวน์โหลด-----
-            if (route.startsWith('/api/'))
-                fail(404, 'ไม่พบรายการที่ร้องขอ');
-            const legacy = {
-                '/dogs.html': 'dogs', '/favorites.html': 'favorites', '/adopt.html': 'adopt', '/requests.html': 'requests', '/auth.html': url.searchParams.get('mode') === 'signup' ? 'signup' : 'login'
-            };
-            if (legacy[route]) {
-                res.writeHead(302, { Location: '/#' + legacy[route] });
-                return res.end();
-            }
-            const staticFiles = {
-                '/': ['index.html', 'text/html'], '/index.html': ['index.html', 'text/html'], '/styles.css': ['styles.css', 'text/css'], '/app.js': ['app.js', 'text/javascript']
-            };
-            const file = staticFiles[route];
-            if (!file || !['GET', 'HEAD'].includes(method))
-                fail(404, 'ไม่พบหน้านี้');
-            res.writeHead(200, { 'Content-Type': `${file[1]}; charset=utf-8`, 'Cache-Control': 'no-cache' });
-            res.end(method === 'HEAD' ? undefined : fs.readFileSync(path.join(__dirname, file[0])));
-        }
-        catch (error) {
-            if (!error.status)
-                console.error(error);
-            if (!res.headersSent)
-                json(res, error.status || 500, { error: error.status ? error.message : 'เซิร์ฟเวอร์ทำรายการไม่สำเร็จ กรุณาลองใหม่' });
-            else
-                res.end();
-        }
-    });
-    server.on('error', error => {
-        console.error(error.code === 'EADDRINUSE' ? 'พอร์ตถูกใช้อยู่ ลองตั้ง $env:PORT=3001 แล้วรันใหม่' : error.message);
-        process.exitCode = 1;
-    });
-    server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1', () => console.log(`JERNONG ready: http://${process.env.HOST || '127.0.0.1'}:${server.address().port}`));
-    function shutdown() {
-        server.close(() => {
-            db.close();
-            process.exit(0);
-        });
-        server.closeIdleConnections();
-    }
-    process.on('SIGTERM', shutdown);
-    process.on('SIGINT', shutdown);
-}
+/* -----JERNONG: Browser JavaScript (Frontend)----- */
 // -----Frontend: ตัวช่วยเรียก backend และสถานะของเว็บไซต์-----
 async function startBrowser() {
     const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({
@@ -428,6 +16,26 @@ async function startBrowser() {
     const statuses = {
         pending: 'กำลังพิจารณา', accepted: 'ตอบรับแล้ว', declined: 'ไม่รับคำขอ', completed: 'น้องได้บ้านแล้ว', closed: 'ประกาศปิดรับคำขอแล้ว'
     };
+    // -----นิสัยน้องหมา: ใช้รายการเดียวกันในหน้าลงประกาศ หน้าค้นหา และหน้ารายละเอียด-----
+    const traitLabels = {
+        playful: 'ขี้เล่น', affectionate: 'ขี้อ้อน', calm: 'ใจเย็น', people: 'ชอบอยู่กับคน',
+        independent: 'อยู่ตามลำพังได้', active: 'ชอบออกกำลังกาย', small_space: 'ปรับตัวกับพื้นที่จำกัดได้',
+        quiet: 'เห่าน้อย', children: 'เข้ากับเด็กได้', pets: 'เข้ากับสัตว์ตัวอื่นได้'
+    };
+    for (const [trait, labelText] of Object.entries(traitLabels)) {
+        for (const [containerId, name] of [['filter-traits', 'trait'], ['post-traits', 'traits']]) {
+            const label = document.createElement('label');
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.name = name;
+            checkbox.value = trait;
+            label.append(checkbox, ' ' + labelText);
+            document.getElementById(containerId).append(label);
+        }
+    }
+    function dogTraits(dog) {
+        return new Set(dog.traits || []);
+    }
     function adoptionLabel(dog) {
         return dog.has_home ? 'น้องได้บ้านแล้ว' : 'ตอบรับคำขอแล้ว';
     }
@@ -456,7 +64,7 @@ async function startBrowser() {
             });
         }
         catch {
-            throw new Error('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ กรุณาเปิด node app.js และเข้าเว็บผ่าน http://127.0.0.1:3000');
+            throw new Error('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ กรุณาเปิด node app.js และเข้าเว็บผ่าน http://localhost:3107');
         }
         let data;
         try {
@@ -502,17 +110,11 @@ async function startBrowser() {
             }
         });
     }
-    // -----Frontend: ตัวอย่างน้องหมาจากดีไซน์เดิม ไม่ใช่ประกาศของผู้ใช้-----
-    const sampleCards = Array.from(document.querySelectorAll('#dog-grid .dog-card'));
-    const samples = sampleCards.map((card, index) => ({
-        id: `sample-${index + 1}`, name: card.querySelector('h3').textContent, breed: card.querySelector('.dog-info p').textContent.split(' · ')[0],
-        keywords: card.dataset.name, sex: card.dataset.sex, months: Number(card.dataset.months), size: card.dataset.size,
-        traits: card.dataset.traits.split(' '), ready: card.dataset.ready === 'true', photo: card.querySelector('img').src, sample: true,
-        description: 'น้องหมาตัวอย่างจากดีไซน์เว็บไซต์เดิม สามารถบันทึกรายการโปรดได้ ส่วนการส่งคำขอและแชทใช้กับประกาศที่สมาชิกลงจริง', location: 'ข้อมูลตัวอย่าง', created_at: 0
-    }));
+    // -----Frontend: โหลดประกาศน้องหมาจริงจาก backend-----
     async function loadDogs() {
         const data = await api('/dogs');
-        state.dogs = [...data.dogs, ...samples];
+        state.dogs = data.dogs;
+        renderFeatured();
     }
     async function loadFavorites() {
         state.favorites = new Set(state.user ? (await api('/favorites')).ids : []);
@@ -551,6 +153,16 @@ async function startBrowser() {
             el.innerHTML = state.user ? `<a class="account-name" href="#profile/${encodeURIComponent(state.user.id)}" title="ดูโปรไฟล์ของฉัน">${escape(state.user.name)}</a><a href="#home" data-logout>LOG OUT</a>` : originalAccounts[i];
         });
     }
+    // -----Frontend: อัปเดตบัญชีเมื่อมีการล็อกอินหรือออกจากระบบในแท็บอื่น-----
+    async function syncUser() {
+        const user = (await api('/me')).user;
+        if (user?.id === state.user?.id)
+            return;
+        state.user = user;
+        renderAccounts();
+        await loadFavorites();
+        resetChat();
+    }
     function showAuth(mode) {
         for (const name of ['login', 'signup', 'forgot'])
             document.querySelector('#' + name + '-form').hidden = name !== mode;
@@ -587,7 +199,7 @@ async function startBrowser() {
         const ready = Boolean(document.querySelector('.filters input[name="status"]:checked'));
         const dogs = state.dogs.filter(d => (!query || `${d.name} ${d.breed} ${d.keywords || ''}`.toLocaleLowerCase('th').includes(query))
             && (sex === 'all' || d.sex === sex) && (selectedAge === 'all' || (d.months < 12 ? 'puppy' : d.months <= 60 ? 'adult' : 'senior') === selectedAge)
-            && (!selectedSizes.length || selectedSizes.includes(d.size)) && traits.every(t => d.traits.includes(t)) && (!ready || d.ready)
+            && (!selectedSizes.length || selectedSizes.includes(d.size)) && traits.every(t => dogTraits(d).has(t)) && (!ready || d.ready)
             && (state.page !== 'favorites' || state.favorites.has(d.id)));
         const sort = document.getElementById('sort-order').value;
         dogs.sort(function (firstDog, secondDog) {
@@ -599,7 +211,7 @@ async function startBrowser() {
             }
             return secondDog.created_at - firstDog.created_at;
         });
-        document.getElementById('dog-grid').innerHTML = dogs.slice(0, visibleLimit).map(d => `<article class="dog-card"><div class="dog-image"><a href="#detail/${encodeURIComponent(d.id)}" aria-label="ดูข้อมูล ${escape(d.name)}"><img src="${escape(d.photo)}" alt="${escape(d.name)}" loading="lazy"></a><span class="ear ear-left"></span><span class="ear ear-right"></span><button class="heart" type="button" data-favorite="${escape(d.id)}" aria-label="บันทึก ${escape(d.name)} ในรายการโปรด">♡</button></div><div class="dog-info"><h3><a href="#detail/${encodeURIComponent(d.id)}">${escape(d.name)}</a></h3><p>${escape(d.breed)} · ${sexes[d.sex]} · ${age(d.months)}</p>${d.owner_name ? `<p>โดย <a class="profile-link" href="#profile/${encodeURIComponent(d.owner_id)}">${escape(d.owner_name)}</a></p>` : ''}<span class="dog-size">${sizes[d.size]}</span>${!d.sample && !d.ready ? `<p>${adoptionLabel(d)}</p>` : ''}</div></article>`).join('');
+        document.getElementById('dog-grid').innerHTML = dogs.slice(0, visibleLimit).map(d => `<article class="dog-card"><div class="dog-image"><a href="#detail/${encodeURIComponent(d.id)}" aria-label="ดูข้อมูล ${escape(d.name)}"><img src="${escape(d.photo)}" alt="${escape(d.name)}" loading="lazy"></a><span class="ear ear-left"></span><span class="ear ear-right"></span><button class="heart" type="button" data-favorite="${escape(d.id)}" aria-label="บันทึก ${escape(d.name)} ในรายการโปรด">♡</button></div><div class="dog-info"><h3><a href="#detail/${encodeURIComponent(d.id)}">${escape(d.name)}</a></h3><p>${escape(d.breed)} · ${sexes[d.sex]} · ${age(d.months)}</p>${d.owner_name ? `<p>โดย <a class="profile-link" href="#profile/${encodeURIComponent(d.owner_id)}">${escape(d.owner_name)}</a></p>` : ''}<span class="dog-size">${sizes[d.size]}</span>${!d.ready ? `<p>${adoptionLabel(d)}</p>` : ''}</div></article>`).join('');
         document.getElementById('result-count').textContent = `พบน้องหมาทั้งหมด ${dogs.length} ตัว`;
         document.getElementById('no-results').hidden = dogs.length > 0;
         document.getElementById('load-more').hidden = dogs.length <= visibleLimit;
@@ -624,19 +236,25 @@ async function startBrowser() {
         renderDogs();
     });
     // -----Frontend: หน้าแรกและการ์ดหมาแนะนำ คงโครงสร้างเดิม-----
-    let featuredIndex = 0;
-    const featuredNames = ['มะลิ', 'บ๊วย', 'ถุงเงิน'];
+    let featuredDogId = null;
     function renderFeatured(step = 0) {
-        featuredIndex = (featuredIndex + step + featuredNames.length) % featuredNames.length;
-        const dog = samples.find(d => d.name === featuredNames[featuredIndex]);
-        if (!dog)
+        const readyDogs = state.dogs.filter(dog => dog.ready);
+        const feature = document.querySelector('.feature');
+        feature.hidden = readyDogs.length === 0;
+        if (!readyDogs.length)
             return;
+        const currentIndex = Math.max(0, readyDogs.findIndex(dog => dog.id === featuredDogId));
+        const nextIndex = (currentIndex + step + readyDogs.length) % readyDogs.length;
+        const dog = readyDogs[nextIndex];
+        featuredDogId = dog.id;
         document.getElementById('feature-name').textContent = dog.name;
         document.getElementById('feature-sex').textContent = sexes[dog.sex];
         document.getElementById('feature-age').textContent = age(dog.months);
         document.getElementById('feature-size').textContent = sizes[dog.size];
         document.getElementById('feature-image').src = dog.photo;
         document.getElementById('feature-image').alt = dog.name;
+        document.getElementById('feature-link').href = '#detail/' + encodeURIComponent(dog.id);
+        document.getElementById('feature-link').setAttribute('aria-label', 'ดูข้อมูล ' + dog.name);
         document.querySelector('.like').dataset.favorite = dog.id;
         updateHearts();
     }
@@ -644,6 +262,22 @@ async function startBrowser() {
     document.querySelector('.next').addEventListener('click', () => renderFeatured(1));
     renderFeatured();
     // -----Frontend: ลงประกาศหาบ้านและอัปโหลดรูป-----
+    // รายการสายพันธุ์ที่เลือกได้ตอนลงประกาศ; สายพันธุ์อื่นกรอกเองได้
+    const breedSelect = document.getElementById('dog-breed');
+    const customBreed = document.getElementById('dog-breed-other');
+    const otherBreedOption = breedSelect.querySelector('option[value="other"]');
+    document.querySelectorAll('.breed-grid .breed').forEach(link => {
+        const breed = new URLSearchParams(link.hash.split('?')[1] || '').get('breed');
+        if (breed)
+            breedSelect.insertBefore(new Option(link.querySelector('span').textContent.trim(), breed), otherBreedOption);
+    });
+    function toggleCustomBreed() {
+        const isOther = breedSelect.value === 'other';
+        customBreed.hidden = !isOther;
+        customBreed.required = isOther;
+        if (!isOther) customBreed.value = '';
+    }
+    breedSelect.addEventListener('change', toggleCustomBreed);
     document.getElementById('dog-photo').addEventListener('change', () => {
         if (previewURL)
             URL.revokeObjectURL(previewURL);
@@ -663,6 +297,11 @@ async function startBrowser() {
     bindForm('#adopt-form', async (form, data) => {
         if (!needLogin())
             return;
+        if (breedSelect.value === 'other') {
+            const breed = customBreed.value.trim();
+            if (!breed) throw new Error('กรุณากรอกสายพันธุ์น้องหมา');
+            data.set('breed', breed);
+        }
         const file = document.getElementById('dog-photo').files[0];
         if (!file)
             throw new Error('กรุณาเลือกรูปน้องหมา');
@@ -677,7 +316,10 @@ async function startBrowser() {
         };
         const result = await api('/dogs', { method: 'POST', body });
         await loadDogs();
+        featuredDogId = result.id;
+        renderFeatured();
         form.reset();
+        toggleCustomBreed();
         document.getElementById('photo-preview').hidden = true;
         form.querySelector('.form-message').textContent = '';
         location.hash = 'detail/' + result.id;
@@ -691,9 +333,30 @@ async function startBrowser() {
             return;
         }
         const owned = state.user?.id === dog.owner_id;
-        const requestAction = dog.ready ? `<button class="button button-brown" data-request="${escape(dog.id)}">ส่งคำขอรับเลี้ยง</button>` : '';
-        const adoptionStatus = !dog.sample && !dog.ready ? `<p>${adoptionLabel(dog)}</p>` : '';
-        container.innerHTML = `<img class="detail-photo" src="${escape(dog.photo)}" alt="${escape(dog.name)}"><div class="detail-copy"><h2>${escape(dog.name)}</h2><p>${escape(dog.breed)} · ${sexes[dog.sex]} · ${age(dog.months)} · ${sizes[dog.size]}</p><p>จังหวัด: ${escape(dog.location)}</p><p>${escape(dog.description)}</p>${adoptionStatus}${dog.owner_name ? `<p>ผู้ดูแล <a class="profile-link" href="#profile/${encodeURIComponent(dog.owner_id)}">${escape(dog.owner_name)}</a></p>` : ''}<div class="detail-actions"><button class="button button-peach" data-favorite="${escape(dog.id)}" aria-label="บันทึกในรายการโปรด">♡</button>${dog.sample ? '<p>ข้อมูลตัวอย่าง สมัครสมาชิกและลงประกาศจริงเพื่อใช้งานคำขอและแชท</p>' : owned ? '<a class="button button-brown" href="#requests">ดูคำขอรับเลี้ยง</a>' : `${requestAction}<button class="button button-peach" data-chat-dog="${escape(dog.id)}">แชทกับผู้ดูแล</button>`}<a class="button button-peach" href="#dogs">กลับหน้าค้นหา</a></div></div>`;
+        const requestAction = dog.ready ? `<button class="button button-peach detail-request" data-request="${escape(dog.id)}">ส่งคำขอรับเลี้ยง</button>` : '';
+        const adoptionStatus = !dog.ready ? `<p>${adoptionLabel(dog)}</p>` : '';
+        const traits = [...dogTraits(dog)].filter(trait => traitLabels[trait]).map(trait => escape(traitLabels[trait]));
+        container.innerHTML = `
+            <a class="detail-close" href="#dogs" aria-label="กลับหน้าค้นหา">×</a>
+            <div class="detail-media">
+                <img class="detail-photo" src="${escape(dog.photo)}" alt="${escape(dog.name)}">
+                ${owned ? '<a class="button button-peach detail-request" href="#requests">ดูคำขอรับเลี้ยง</a>' : requestAction}
+            </div>
+            <div class="detail-copy">
+                <h2>${escape(dog.name)}</h2>
+                <div class="detail-information">
+                    <p>${escape(dog.breed)} · ${sexes[dog.sex]} · ${age(dog.months)} · ${sizes[dog.size]}</p>
+                    <p>จังหวัด: ${escape(dog.location)}</p>
+                    ${traits.length ? `<p>นิสัย: ${traits.join(' · ')}</p>` : ''}
+                    <p>${escape(dog.description)}</p>
+                    ${adoptionStatus}
+                </div>
+                <div class="detail-actions">
+                    <button class="button button-peach" data-favorite="${escape(dog.id)}" aria-label="บันทึกในรายการโปรด">♡</button>
+                    ${owned ? '' : `<button class="button button-peach" data-chat-dog="${escape(dog.id)}">แชทกับผู้ดูแล</button>`}
+                </div>
+                ${dog.owner_name ? `<p class="detail-owner">ผู้ดูแล <a class="profile-link" href="#profile/${encodeURIComponent(dog.owner_id)}">${escape(dog.owner_name)}</a></p>` : ''}
+            </div>`;
         updateHearts();
     }
     async function renderProfile(id, version) {
@@ -943,11 +606,31 @@ async function startBrowser() {
             delete button.dataset.busy;
         }
     });
+    // -----Frontend: แอนิเมชันเลื่อนขึ้นแบบ modal sheet เมื่อกดเมนู navigation-----
+    let animateNavigation = false;
+    document.addEventListener('click', event => {
+        const link = event.target.closest('[data-page] nav a[href^="#"]');
+        if (link && event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && link.hash !== location.hash)
+            animateNavigation = true;
+    });
+    document.addEventListener('animationend', event => {
+        if (event.animationName === 'navigationSheetIn')
+            event.target.classList.remove('nav-sheet-enter');
+    });
     // -----Frontend: เปลี่ยนหน้าใน HTML เดียว โดยใช้คลาสและดีไซน์เดิม-----
     async function route() {
         const version = ++state.routeVersion;
         const [path, query = ''] = (location.hash.slice(1) || 'home').split('?'), [name, id] = path.split('/');
         const page = ['home', 'dogs', 'favorites', 'adopt', 'login', 'signup', 'forgot', 'requests', 'detail', 'profile', 'chat'].includes(name) ? name : 'home';
+        try {
+            await syncUser();
+        }
+        catch (error) {
+            notice(error.message);
+            return;
+        }
+        if (version !== state.routeVersion)
+            return;
         if ((['adopt', 'favorites', 'requests', 'chat'].includes(page) || (page === 'profile' && !id)) && !needLogin())
             return;
         state.page = page;
@@ -960,7 +643,19 @@ async function startBrowser() {
             home: 'เพื่อนใหม่ เริ่มได้ที่นี่', dogs: 'ค้นหาน้องหมา', favorites: 'รายการโปรด', adopt: 'หาบ้านให้น้องหมา', login: 'เข้าสู่ระบบ', signup: 'สมัครสมาชิก', forgot: 'ลืมรหัสผ่าน', requests: 'คำขอของฉัน', detail: 'รายละเอียดน้องหมา', profile: 'โปรไฟล์', chat: 'ห้องแชท'
         }[page]) + ' — JERNONG';
         window.scrollTo(0, 0);
+        document.querySelectorAll('[data-page] > main.nav-sheet-enter').forEach(main => main.classList.remove('nav-sheet-enter'));
+        if (animateNavigation) {
+            const main = document.querySelector(`[data-page="${visible}"] > main`);
+            if (main) {
+                // หน้า favorites กับ dogs ใช้ main เดียวกัน จึงเริ่มแอนิเมชันใหม่ทุกครั้งที่สลับหน้า
+                void main.offsetWidth;
+                main.classList.add('nav-sheet-enter');
+            }
+            animateNavigation = false;
+        }
         try {
+            if (page === 'home')
+                await loadDogs();
             if (visible === 'auth')
                 showAuth(page);
             if (visible === 'dogs') {
@@ -996,11 +691,17 @@ async function startBrowser() {
         await Promise.all([loadDogs(), loadFavorites()]);
     }
     catch (error) {
-        state.dogs = [...samples];
+        state.dogs = [];
         notice(error.message);
     }
     renderAccounts();
     renderDogs();
     window.addEventListener('hashchange', route);
+    window.addEventListener('focus', () => {
+        if (state.page === 'requests')
+            route();
+    });
     await route();
 }
+
+window.addEventListener('DOMContentLoaded', startBrowser);
